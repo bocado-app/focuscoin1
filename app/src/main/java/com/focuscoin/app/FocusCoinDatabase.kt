@@ -200,11 +200,17 @@ interface CoinTransactionDao {
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun insertIgnore(entity: CoinTransactionEntity): Long
 
-    @Query("SELECT COALESCE(SUM(CASE WHEN type IN ('EARN', 'BONUS') THEN amount WHEN type = 'SPEND' THEN -amount ELSE 0 END), 0) FROM coin_transactions")
+    @Query("SELECT COALESCE(SUM(CASE WHEN type IN ('EARN', 'BONUS') THEN amount WHEN type IN ('SPEND', 'TAX') THEN -amount ELSE 0 END), 0) FROM coin_transactions")
     suspend fun netCoinBalance(): Int
 
     @Query("SELECT COALESCE(SUM(amount), 0) FROM coin_transactions WHERE type = 'BONUS' AND memo LIKE '공부 앱 보너스%' AND createdAt BETWEEN :startedAt AND :endedAt")
     suspend fun studyAppBonusCoins(startedAt: Long, endedAt: Long): Int
+
+    @Query("SELECT COALESCE(SUM(amount), 0) FROM coin_transactions WHERE type IN ('EARN', 'BONUS') AND createdAt BETWEEN :startedAt AND :endedAt")
+    suspend fun earnedCoinsBetween(startedAt: Long, endedAt: Long): Int
+
+    @Query("SELECT * FROM coin_transactions WHERE id = :id LIMIT 1")
+    suspend fun getTransaction(id: String): CoinTransactionEntity?
 
     @Query("DELETE FROM coin_transactions")
     suspend fun clear()
@@ -227,7 +233,7 @@ interface DailyAttendancePurchaseDao {
 
 @Database(
     entities = [AppLockEntity::class, StudyBonusAppEntity::class, StudyPlanEntity::class, SubjectPlanEntity::class, DailyLearningMemoEntity::class, StudySessionEntity::class, CoinTransactionEntity::class, DailyAttendancePurchaseEntity::class],
-    version = 9,
+    version = 10,
     exportSchema = false
 )
 abstract class FocusCoinDatabase : RoomDatabase() {
@@ -319,6 +325,13 @@ abstract class FocusCoinDatabase : RoomDatabase() {
         val MIGRATION_8_9 = object : Migration(8, 9) {
             override fun migrate(database: SupportSQLiteDatabase) {
                 database.execSQL("CREATE TABLE IF NOT EXISTS daily_attendance_purchases (date TEXT NOT NULL PRIMARY KEY, purchasedAt INTEGER NOT NULL, costCoins INTEGER NOT NULL)")
+            }
+        }
+        val MIGRATION_9_10 = object : Migration(9, 10) {
+            override fun migrate(database: SupportSQLiteDatabase) {
+                // Coin values in the ledger and session summaries are stored as hundredths.
+                database.execSQL("UPDATE coin_transactions SET amount = amount * 100")
+                database.execSQL("UPDATE study_sessions SET earnedCoins = earnedCoins * 100")
             }
         }
     }

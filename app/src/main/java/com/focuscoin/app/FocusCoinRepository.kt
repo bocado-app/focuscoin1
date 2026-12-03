@@ -21,6 +21,8 @@ import java.util.Date
 import java.util.Locale
 import java.util.UUID
 import kotlin.math.min
+import kotlin.math.ceil
+import kotlin.math.roundToInt
 
 data class TimerSnapshot(
     val sessionId: String = "",
@@ -37,8 +39,9 @@ data class TimerSnapshot(
 }
 
 data class PreferenceState(
-    val balance: Int = 0,
-    val coinPerMinute: Int = 1,
+    val balanceCents: Int = 0,
+    val coinPerMinuteCents: Int = 100,
+    val dailyCoinCap: Int = 210,
     val completionBonus: Int = 10,
     val studyAppDailyBonusCapCoins: Int = 60,
     val emergencyUnlockEnabled: Boolean = true,
@@ -49,7 +52,10 @@ data class PreferenceState(
     val breakStudyRemainderMinutes: Int = 0,
     val breakUntil: Long = 0L,
     val timer: TimerSnapshot = TimerSnapshot()
-)
+) {
+    val balance: Double get() = balanceCents / 100.0
+    val coinPerMinute: Double get() = coinPerMinuteCents / 100.0
+}
 
 sealed interface UnlockResult {
     data class Success(val until: Long, val durationMinutes: Int) : UnlockResult
@@ -80,8 +86,11 @@ class FocusCoinRepository(
     private val mutex = Mutex()
 
     private object Keys {
-        val balance = intPreferencesKey("coin_balance")
-        val rate = intPreferencesKey("coin_per_minute")
+        val balanceCents = intPreferencesKey("coin_balance_cents")
+        val legacyBalance = intPreferencesKey("coin_balance")
+        val rateCents = intPreferencesKey("coin_per_minute_cents")
+        val legacyRate = intPreferencesKey("coin_per_minute")
+        val dailyCoinCap = intPreferencesKey("daily_coin_cap")
         val bonus = intPreferencesKey("completion_bonus")
         val studyAppDailyBonusCap = intPreferencesKey("study_app_daily_bonus_cap")
         val emergencyEnabled = booleanPreferencesKey("emergency_enabled")
@@ -99,12 +108,14 @@ class FocusCoinRepository(
         val timerResumedAt = longPreferencesKey("timer_resumed_at")
         val timerSubjectPlanId = stringPreferencesKey("timer_subject_plan_id")
         val timerSubjectName = stringPreferencesKey("timer_subject_name")
+        val taxProcessedThrough = stringPreferencesKey("tax_processed_through")
     }
 
     val preferenceFlow: Flow<PreferenceState> = store.data.map { p ->
         PreferenceState(
-            balance = (p[Keys.balance] ?: 0).coerceAtLeast(0),
-            coinPerMinute = (p[Keys.rate] ?: 1).coerceIn(1, 100),
+            balanceCents = (p[Keys.balanceCents] ?: ((p[Keys.legacyBalance] ?: 0).toLong() * 100L).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()).coerceAtLeast(0),
+            coinPerMinuteCents = (p[Keys.rateCents] ?: ((p[Keys.legacyRate] ?: 1) * 100)).coerceIn(1, 10_000),
+            dailyCoinCap = (p[Keys.dailyCoinCap] ?: 210).coerceIn(0, 100_000),
             completionBonus = (p[Keys.bonus] ?: 10).coerceIn(0, 1000),
             studyAppDailyBonusCapCoins = (p[Keys.studyAppDailyBonusCap] ?: 60).coerceIn(0, 10_000),
             emergencyUnlockEnabled = p[Keys.emergencyEnabled] ?: true,
@@ -137,36 +148,79 @@ class FocusCoinRepository(
     val attendancePurchases: Flow<List<DailyAttendancePurchaseEntity>> = attendanceDao.observeAll()
 
     suspend fun purchaseDailyAttendance(now: Long = System.currentTimeMillis()): DailyAttendancePurchaseResult = mutex.withLock {
+        processMissedAttendanceTaxesLocked(now)
         val date = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date(now))
         if (attendanceDao.get(date) != null) return@withLock DailyAttendancePurchaseResult.AlreadyPurchased
         val price = 150
         val preferences = preferenceFlow.firstValue()
         if (preferences.balance < price) {
-            return@withLock DailyAttendancePurchaseResult.InsufficientCoins(price - preferences.balance)
+            return@withLock DailyAttendancePurchaseResult.InsufficientCoins(ceil(price - preferences.balance).toInt())
         }
         val purchased = database.withTransaction {
             if (attendanceDao.insertIgnore(DailyAttendancePurchaseEntity(date, now, price)) == -1L) {
                 false
             } else {
                 val transactionInserted = transactionDao.insertIgnore(
-                    CoinTransactionEntity("attendance:$date", now, "SPEND", price, memo = "일일 출석 구매")
+                    CoinTransactionEntity("attendance:$date", now, "SPEND", price * 100, memo = "일일 출석 구매")
                 ) != -1L
                 if (!transactionInserted) attendanceDao.delete(date)
                 transactionInserted
             }
         }
         if (!purchased) return@withLock DailyAttendancePurchaseResult.AlreadyPurchased
-        store.edit { it[Keys.balance] = (preferences.balance - price).coerceAtLeast(0) }
+        store.edit { p -> p[Keys.balanceCents] = (preferences.balanceCents - price * 100).coerceAtLeast(0) }
         DailyAttendancePurchaseResult.Purchased
     }
 
     suspend fun reconcileBalance() = mutex.withLock {
         val ledgerBalance = transactionDao.netCoinBalance().coerceAtLeast(0)
-        store.edit { it[Keys.balance] = ledgerBalance }
+        store.edit { it[Keys.balanceCents] = ledgerBalance }
+    }
+
+    /** Applies one 50% tax for each completed day without an attendance purchase. */
+    suspend fun processMissedAttendanceTaxes(now: Long = System.currentTimeMillis()) = mutex.withLock {
+        processMissedAttendanceTaxesLocked(now)
+    }
+
+    private suspend fun processMissedAttendanceTaxesLocked(now: Long) {
+        val today = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date(now))
+        val savedThrough = store.data.first()[Keys.taxProcessedThrough]
+        val through: String
+        if (savedThrough.isNullOrBlank()) {
+            val yesterday = shiftDate(today, -1)
+            val priorDay = shiftDate(yesterday, -1)
+            val savedSettings = store.data.first()
+            val hasExistingCoins = (savedSettings[Keys.legacyBalance] ?: 0) > 0 || transactionDao.netCoinBalance() > 0
+            through = if (hasExistingCoins) priorDay else yesterday
+            store.edit { it[Keys.taxProcessedThrough] = through }
+        } else through = savedThrough
+        var date = shiftDate(through, 1)
+        while (date < today) {
+            if (attendanceDao.get(date) == null) {
+                database.withTransaction {
+                    val taxId = "attendance-tax:$date"
+                    if (transactionDao.getTransaction(taxId) == null) {
+                        val balance = transactionDao.netCoinBalance().coerceAtLeast(0)
+                        val tax = balance / 2
+                        if (tax > 0) transactionDao.insertIgnore(
+                            CoinTransactionEntity(taxId, now, "TAX", tax, memo = "미출석 세금 · 잔액의 50%")
+                        )
+                    }
+                }
+            }
+            store.edit { it[Keys.taxProcessedThrough] = date }
+            date = shiftDate(date, 1)
+        }
+        val balance = transactionDao.netCoinBalance().coerceAtLeast(0)
+        store.edit { it[Keys.balanceCents] = balance }
     }
 
     suspend fun finishOnboarding() { store.edit { it[Keys.onboarding] = true } }
-    suspend fun setCoinPerMinute(value: Int) { store.edit { it[Keys.rate] = value.coerceIn(1, 100) } }
+    suspend fun setCoinPerMinute(value: Double) {
+        val cents = (value.coerceIn(0.01, 100.0) * 100.0).roundToInt().coerceIn(1, 10_000)
+        store.edit { it[Keys.rateCents] = cents }
+    }
+    suspend fun setDailyCoinCap(value: Int) { store.edit { it[Keys.dailyCoinCap] = value.coerceIn(0, 100_000) } }
     suspend fun setCompletionBonus(value: Int) { store.edit { it[Keys.bonus] = value.coerceIn(0, 1000) } }
     suspend fun setStudyAppDailyBonusCap(value: Int) {
         store.edit { it[Keys.studyAppDailyBonusCap] = value.coerceIn(0, 10_000) }
@@ -287,13 +341,18 @@ class FocusCoinRepository(
     suspend fun collectStudyBonusUsage(currentUsage: Map<String, Long>, timerRunning: Boolean) = mutex.withLock {
         val today = todayKey()
         val now = System.currentTimeMillis()
+        processMissedAttendanceTaxesLocked(now)
         val preferences = preferenceFlow.firstValue()
         val dayStart = Calendar.getInstance().apply {
             timeInMillis = now
             set(Calendar.HOUR_OF_DAY, 0); set(Calendar.MINUTE, 0); set(Calendar.SECOND, 0); set(Calendar.MILLISECOND, 0)
         }.timeInMillis
-        val alreadyEarnedToday = transactionDao.studyAppBonusCoins(dayStart, now)
-        var remainingDailyCap = (preferences.studyAppDailyBonusCapCoins - alreadyEarnedToday).coerceAtLeast(0).toLong()
+        val alreadyEarnedToday = transactionDao.earnedCoinsBetween(dayStart, now)
+        val appBonusAlreadyEarned = transactionDao.studyAppBonusCoins(dayStart, now)
+        var remainingDailyCapCents = min(
+            (preferences.dailyCoinCap * 100L - alreadyEarnedToday).coerceAtLeast(0L),
+            (preferences.studyAppDailyBonusCapCoins * 100L - appBonusAlreadyEarned).coerceAtLeast(0L)
+        )
         studyBonusAppDao.observeAll().first().filter { it.isEnabled }.forEach { selected ->
             val current = currentUsage[selected.packageName] ?: return@forEach
             if (selected.usageDay != today || current < selected.lastUsageMillis) {
@@ -304,11 +363,11 @@ class FocusCoinRepository(
             val delta = (current - selected.lastUsageMillis).coerceAtLeast(0L)
             val accumulated = selected.remainderMillis + if (timerRunning) delta else 0L
             val eligibleMinutes = accumulated / 60_000L
-            val bonusMinutes = eligibleMinutes.coerceAtMost(remainingDailyCap)
-            remainingDailyCap -= bonusMinutes
+            val bonusMinutes = eligibleMinutes.coerceAtMost(remainingDailyCapCents / 100L)
+            remainingDailyCapCents -= bonusMinutes * 100L
             val updated = selected.copy(
                 lastUsageMillis = current,
-                remainderMillis = if (remainingDailyCap == 0L || bonusMinutes < eligibleMinutes) 0L else accumulated % 60_000L,
+                remainderMillis = if (remainingDailyCapCents == 0L || bonusMinutes < eligibleMinutes) 0L else accumulated % 60_000L,
                 rewardedMinutes = selected.rewardedMinutes + bonusMinutes
             )
             if (bonusMinutes <= 0L) {
@@ -316,7 +375,7 @@ class FocusCoinRepository(
                 return@forEach
             }
 
-            val amount = bonusMinutes.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+            val amount = (bonusMinutes * 100L).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
             val transaction = CoinTransactionEntity(
                 id = "study-app:${UUID.randomUUID()}",
                 createdAt = System.currentTimeMillis(),
@@ -332,19 +391,19 @@ class FocusCoinRepository(
                 row != -1L
             }
             if (inserted) {
-                store.edit { p -> p[Keys.balance] = ((p[Keys.balance] ?: 0) + amount).coerceAtLeast(0) }
+                store.edit { p -> p[Keys.balanceCents] = (currentBalanceCents(p) + amount).coerceAtLeast(0) }
             }
         }
     }
 
-    suspend fun startTimer(minutes: Int, subjectPlanId: String? = null, subjectName: String = "") = mutex.withLock {
+    suspend fun startTimer(subjectPlanId: String? = null, subjectName: String = "") = mutex.withLock {
         val now = System.currentTimeMillis()
         val id = UUID.randomUUID().toString()
         store.edit { p ->
             p[Keys.timerId] = id
             p[Keys.timerStatus] = "RUNNING"
             p[Keys.timerStartedAt] = now
-            p[Keys.timerPlanned] = minutes.coerceIn(1, 180)
+            p[Keys.timerPlanned] = 0
             p[Keys.timerElapsed] = 0L
             p[Keys.timerResumedAt] = now
             p[Keys.timerSubjectPlanId] = subjectPlanId.orEmpty()
@@ -373,44 +432,54 @@ class FocusCoinRepository(
     }
 
     suspend fun finishTimer(): Int? = mutex.withLock {
+        processMissedAttendanceTaxesLocked(System.currentTimeMillis())
         val current = preferenceFlow.firstValue()
         val timer = current.timer
         if (timer.sessionId.isBlank() || timer.status !in setOf("RUNNING", "PAUSED")) return@withLock null
         val now = System.currentTimeMillis()
         val elapsed = timer.elapsedAt(now)
         val plannedMillis = timer.plannedMinutes * 60_000L
-        val completed = min(elapsed, plannedMillis)
-        val full = elapsed >= plannedMillis
-        val minutes = (completed / 60_000L).toInt()
+        val completed = if (timer.plannedMinutes > 0) min(elapsed, plannedMillis) else elapsed
+        val full = timer.plannedMinutes > 0 && elapsed >= plannedMillis
+        val minutes = (completed / 60_000L).toInt().coerceAtLeast(0)
         val totalStudyMinutes = current.breakStudyRemainderMinutes + minutes
         val breakEarnedMinutes = totalStudyMinutes / 25 * 5
         val breakRemainder = totalStudyMinutes % 25
-        val earned = minutes * current.coinPerMinute + if (full) current.completionBonus else 0
-        val totalEarned = earned + transactionDao.studyAppBonusCoins(timer.startedAt, now)
-
-        sessionDao.insertIgnore(
-            StudySessionEntity(
-                id = timer.sessionId,
-                startedAt = timer.startedAt,
-                endedAt = now,
-                plannedMinutes = timer.plannedMinutes,
-                completedMinutes = minutes,
-                status = if (full) "COMPLETED" else "ABANDONED",
-                earnedCoins = totalEarned,
-                subjectPlanId = timer.subjectPlanId,
-                subjectName = timer.subjectName,
-                breakEarnedMinutes = breakEarnedMinutes
-            )
+        val todayStart = startOfDate(SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date(now)))
+        val dailyEarned = transactionDao.earnedCoinsBetween(todayStart, now)
+        var remainingCap = (current.dailyCoinCap.toLong() * 100L - dailyEarned).coerceAtLeast(0L)
+        val studyEarnCents = (minutes.toLong() * current.coinPerMinuteCents).coerceAtMost(Int.MAX_VALUE.toLong())
+        val earnedCents = min(studyEarnCents, remainingCap).toInt()
+        remainingCap -= earnedCents
+        val completionBonusCents = if (full) min(current.completionBonus.toLong() * 100L, remainingCap).toInt() else 0
+        val studyAppBonusCents = transactionDao.studyAppBonusCoins(timer.startedAt, now)
+        val totalEarnedCents = earnedCents + completionBonusCents + studyAppBonusCents
+        val session = StudySessionEntity(
+            id = timer.sessionId,
+            startedAt = timer.startedAt,
+            endedAt = now,
+            plannedMinutes = timer.plannedMinutes,
+            completedMinutes = minutes,
+            status = if (timer.plannedMinutes == 0 || full) "COMPLETED" else "ABANDONED",
+            earnedCoins = totalEarnedCents,
+            subjectPlanId = timer.subjectPlanId,
+            subjectName = timer.subjectName,
+            breakEarnedMinutes = breakEarnedMinutes
         )
-        if (minutes > 0) addTransactionOnce(
-            CoinTransactionEntity("${timer.sessionId}:earn", now, "EARN", minutes * current.coinPerMinute, memo = "공부 ${minutes}분")
-        )
-        if (full && current.completionBonus > 0) addTransactionOnce(
-            CoinTransactionEntity("${timer.sessionId}:bonus", now, "BONUS", current.completionBonus, memo = "집중 세션 완주 보너스")
-        )
+        val inserted = database.withTransaction {
+            if (sessionDao.insertIgnore(session) == -1L) false else {
+                if (earnedCents > 0) transactionDao.insertIgnore(CoinTransactionEntity("${timer.sessionId}:earn", now, "EARN", earnedCents, memo = "공부 ${minutes}분"))
+                if (completionBonusCents > 0) transactionDao.insertIgnore(CoinTransactionEntity("${timer.sessionId}:bonus", now, "BONUS", completionBonusCents, memo = "집중 세션 완주 보너스"))
+                true
+            }
+        }
+        val balanceAfterSettlement = transactionDao.netCoinBalance().coerceAtLeast(0)
         store.edit { p ->
-            p[Keys.breakBalance] = ((p[Keys.breakBalance] ?: 0) + breakEarnedMinutes).coerceAtLeast(0)
-            p[Keys.breakStudyRemainder] = breakRemainder
+            if (inserted) {
+                p[Keys.breakBalance] = ((p[Keys.breakBalance] ?: 0) + breakEarnedMinutes).coerceAtLeast(0)
+                p[Keys.breakStudyRemainder] = breakRemainder
+            }
+            p[Keys.balanceCents] = balanceAfterSettlement
             p[Keys.timerId] = ""
             p[Keys.timerStatus] = "IDLE"
             p[Keys.timerStartedAt] = 0L
@@ -420,7 +489,7 @@ class FocusCoinRepository(
             p[Keys.timerSubjectPlanId] = ""
             p[Keys.timerSubjectName] = ""
         }
-        totalEarned
+        if (inserted) totalEarnedCents else 0
     }
 
     suspend fun refreshTimer(): Int? {
@@ -432,6 +501,7 @@ class FocusCoinRepository(
     }
 
     suspend fun unlock(packageName: String, emergency: Boolean): UnlockResult = mutex.withLock {
+        processMissedAttendanceTaxesLocked(System.currentTimeMillis())
         val config = lockDao.get(packageName) ?: return@withLock UnlockResult.AppNotSelected
         if (!config.isLocked) return@withLock UnlockResult.AppNotSelected
         val now = System.currentTimeMillis()
@@ -458,16 +528,16 @@ class FocusCoinRepository(
             return@withLock UnlockResult.Success(until, duration)
         } else {
             if (prefs.balance < config.unlockCostCoins) {
-                return@withLock UnlockResult.InsufficientCoins(config.unlockCostCoins - prefs.balance)
+                return@withLock UnlockResult.InsufficientCoins(ceil(config.unlockCostCoins - prefs.balance).toInt())
             }
             val until = maxOf(config.unlockedUntil, now) + duration * 60_000L
             database.withTransaction {
                 transactionDao.insertIgnore(
-                    CoinTransactionEntity(UUID.randomUUID().toString(), now, "SPEND", config.unlockCostCoins, packageName, "${config.appName} 이용권", duration)
+                    CoinTransactionEntity(UUID.randomUUID().toString(), now, "SPEND", config.unlockCostCoins * 100, packageName, "${config.appName} 이용권", duration)
                 )
                 lockDao.upsert(config.copy(unlockedUntil = until))
             }
-            store.edit { p -> p[Keys.balance] = (prefs.balance - config.unlockCostCoins).coerceAtLeast(0) }
+            store.edit { p -> p[Keys.balanceCents] = (prefs.balanceCents - config.unlockCostCoins * 100).coerceAtLeast(0) }
             return@withLock UnlockResult.Success(until, duration)
         }
     }
@@ -486,9 +556,12 @@ class FocusCoinRepository(
     private suspend fun addTransactionOnce(transaction: CoinTransactionEntity) {
         val inserted = transactionDao.insertIgnore(transaction)
         if (inserted != -1L) {
-            store.edit { p -> p[Keys.balance] = ((p[Keys.balance] ?: 0) + transaction.amount).coerceAtLeast(0) }
+            store.edit { p -> p[Keys.balanceCents] = (currentBalanceCents(p) + transaction.amount).coerceAtLeast(0) }
         }
     }
+
+    private fun currentBalanceCents(preferences: Preferences): Int =
+        (preferences[Keys.balanceCents] ?: ((preferences[Keys.legacyBalance] ?: 0).toLong() * 100L).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()).coerceAtLeast(0)
 
     private suspend fun Flow<PreferenceState>.firstValue(): PreferenceState = first()
 
@@ -503,4 +576,14 @@ class FocusCoinRepository(
     }
 
     private fun todayKey(): String = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+
+    private fun shiftDate(date: String, days: Int): String = Calendar.getInstance().apply {
+        time = SimpleDateFormat("yyyy-MM-dd", Locale.US).parse(date) ?: Date()
+        add(Calendar.DAY_OF_YEAR, days)
+    }.let { SimpleDateFormat("yyyy-MM-dd", Locale.US).format(it.time) }
+
+    private fun startOfDate(date: String): Long = Calendar.getInstance().apply {
+        time = SimpleDateFormat("yyyy-MM-dd", Locale.US).parse(date) ?: Date()
+        set(Calendar.HOUR_OF_DAY, 0); set(Calendar.MINUTE, 0); set(Calendar.SECOND, 0); set(Calendar.MILLISECOND, 0)
+    }.timeInMillis
 }

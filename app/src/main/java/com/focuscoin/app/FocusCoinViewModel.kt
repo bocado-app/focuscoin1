@@ -98,7 +98,10 @@ class FocusCoinViewModel(
         viewModelScope.launch(Dispatchers.IO) {
             repository.studyPlans.first().forEach { StudyPlanReminderScheduler.schedule(getApplication(), it) }
         }
-        viewModelScope.launch { repository.reconcileBalance() }
+        viewModelScope.launch {
+            repository.processMissedAttendanceTaxes()
+            repository.reconcileBalance()
+        }
         viewModelScope.launch(Dispatchers.IO) {
             baselineStudyUsage()
             lastStudyUsageSampleAt = System.currentTimeMillis()
@@ -184,9 +187,9 @@ class FocusCoinViewModel(
 
     fun retryLoadApps() = viewModelScope.launch(Dispatchers.IO) { loadInstalledApps() }
     fun finishOnboarding() = viewModelScope.launch { repository.finishOnboarding() }
-    fun startTimer(minutes: Int, subject: SubjectPlanEntity? = null) = viewModelScope.launch {
+    fun startTimer(subject: SubjectPlanEntity? = null) = viewModelScope.launch {
         baselineStudyUsage()
-        repository.startTimer(minutes, subject?.id, subject?.subjectName.orEmpty())
+        repository.startTimer(subject?.id, subject?.subjectName.orEmpty())
     }
     fun pauseTimer() = viewModelScope.launch {
         collectStudyUsage(timerRunning = true)
@@ -200,7 +203,8 @@ class FocusCoinViewModel(
         collectStudyUsage(repository.currentPreferences().timer.status == "RUNNING")
         repository.finishTimer()?.let { AppNotifications.show(getApplication(), it) }
     }
-    fun setCoinPerMinute(value: Int) = viewModelScope.launch { repository.setCoinPerMinute(value) }
+    fun setCoinPerMinute(value: Double) = viewModelScope.launch { repository.setCoinPerMinute(value) }
+    fun setDailyCoinCap(value: Int) = viewModelScope.launch { repository.setDailyCoinCap(value) }
     fun setCompletionBonus(value: Int) = viewModelScope.launch { repository.setCompletionBonus(value) }
     fun setStudyAppDailyBonusCap(value: Int) = viewModelScope.launch { repository.setStudyAppDailyBonusCap(value) }
     fun setEmergencyEnabled(value: Boolean) = viewModelScope.launch { repository.setEmergencyEnabled(value) }

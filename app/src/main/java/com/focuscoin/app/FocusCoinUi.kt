@@ -296,6 +296,7 @@ private fun HomeScreen(
     val studyMinutes = todaysSessions.sumOf { it.completedMinutes }
     val earned = todaysTransactions.filter { it.type == "EARN" || it.type == "BONUS" }.sumOf { it.amount }
     val spent = todaysTransactions.filter { it.type == "SPEND" }.sumOf { it.amount }
+    val taxed = todaysTransactions.filter { it.type == "TAX" }.sumOf { it.amount }
     val timer = state.preferences.timer
     val modeLabel = when (timer.status) { "RUNNING" -> "진행 중"; "PAUSED" -> "일시정지"; else -> "비활성" }
     val encouragement = listOf("오늘의 작은 집중이 큰 변화를 만들어요.", "한 번에 한 가지, 지금 할 일에 집중해요.", "꾸준함은 이미 실력입니다.")[Calendar.getInstance().get(Calendar.DAY_OF_YEAR) % 3]
@@ -306,7 +307,7 @@ private fun HomeScreen(
                 Column(Modifier.fillMaxWidth().padding(22.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text("보유 코인", color = Color.White.copy(alpha = .82f))
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text("${state.preferences.balance}", color = Color.White, fontSize = 48.sp, fontWeight = FontWeight.Bold)
+                        Text(formatCoinValue(state.preferences.balance), color = Color.White, fontSize = 48.sp, fontWeight = FontWeight.Bold)
                         Spacer(Modifier.width(8.dp)); Text("코인", color = Color.White.copy(alpha = .9f), style = MaterialTheme.typography.titleMedium)
                     }
                     Text("공부한 만큼 차곡차곡 모아보세요.", color = Color.White.copy(alpha = .82f))
@@ -316,10 +317,11 @@ private fun HomeScreen(
         item {
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 MetricCard("오늘 공부", "${studyMinutes / 60}시간 ${studyMinutes % 60}분", Modifier.weight(1f))
-                MetricCard("오늘 획득", "+$earned", Modifier.weight(1f), CoinGold)
-                MetricCard("오늘 사용", "−$spent", Modifier.weight(1f))
+                MetricCard("오늘 획득", "+${formatCoinCents(earned)}", Modifier.weight(1f), CoinGold)
+                MetricCard("오늘 사용", "−${formatCoinCents(spent)}", Modifier.weight(1f))
             }
         }
+        if (taxed > 0) item { Text("미출석 세금 −${formatCoinCents(taxed)}코인이 적용됐어요.", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
         item {
             Card(
                 shape = RoundedCornerShape(22.dp),
@@ -354,16 +356,17 @@ private fun HomeScreen(
                         Text(if (attendedToday) "출석 완료" else "150 코인", color = MaterialTheme.colorScheme.tertiary, fontWeight = FontWeight.Bold)
                     }
                     if (attendedToday) {
-                        Text("오늘 출석을 구매했어요. 150코인을 사용했습니다.", color = MaterialTheme.colorScheme.onTertiaryContainer)
+                        Text("오늘 출석을 구매했어요. 150코인을 사용했고, 다음날 미출석 세금이 적용되지 않아요.", color = MaterialTheme.colorScheme.onTertiaryContainer)
                     } else {
                         Text("보유 코인 150개를 사용해 오늘 출석을 구매하세요.", color = MaterialTheme.colorScheme.onTertiaryContainer)
                         Text("오늘 모은 코인 수 조건이 아니라, 보유 잔액에서 150개가 차감됩니다.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onTertiaryContainer.copy(alpha = .8f))
+                        Text("오늘 출석을 구매하지 않으면 내일 보유 코인의 절반이 세금으로 차감돼요.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
                         LinearProgressIndicator(
                             progress = { (state.preferences.balance.toFloat() / 150f).coerceIn(0f, 1f) },
                             modifier = Modifier.fillMaxWidth(),
                             color = MaterialTheme.colorScheme.tertiary
                         )
-                        Text("출석 구매 코인 · ${state.preferences.balance.coerceAtMost(150)} / 150", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onTertiaryContainer)
+                        Text("출석 구매 코인 · ${formatCoinValue(state.preferences.balance.coerceAtMost(150.0))} / 150", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onTertiaryContainer)
                         if (state.preferences.balance >= 150) {
                             Button(
                                 onClick = { showAttendanceConfirm = true },
@@ -372,7 +375,7 @@ private fun HomeScreen(
                                 shape = RoundedCornerShape(14.dp)
                             ) { Text(if (attendancePurchaseInProgress) "처리 중…" else "150 코인으로 출석 구매") }
                         } else {
-                            Text("${150 - state.preferences.balance}코인이 더 필요해요. 공부해 모은 코인으로 구매할 수 있어요.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onTertiaryContainer)
+                            Text("${formatCoinValue(150 - state.preferences.balance)}코인이 더 필요해요. 공부해 모은 코인으로 구매할 수 있어요.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onTertiaryContainer)
                         }
                     }
                     if (attendanceMessage.isNotBlank()) {
@@ -1210,6 +1213,7 @@ private fun ReportScreen(state: MainUiState, permissionRefresh: Int) {
     val completed = sessions.count { it.status == "COMPLETED" }
     val earned = transactions.filter { it.type == "EARN" || it.type == "BONUS" }.sumOf { it.amount }
     val spent = transactions.filter { it.type == "SPEND" }.sumOf { it.amount }
+    val taxed = transactions.filter { it.type == "TAX" }.sumOf { it.amount }
     val emergencyCount = transactions.count { it.type == "EMERGENCY_UNLOCK" }
     val appSpend = transactions.filter { it.type == "SPEND" && it.relatedPackageName != null }.groupBy { it.relatedPackageName }
     val studyBonusTransactions = transactions.filter { it.type == "BONUS" && it.memo.startsWith("공부 앱 보너스") }
@@ -1255,9 +1259,10 @@ private fun ReportScreen(state: MainUiState, permissionRefresh: Int) {
                     Divider()
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                         ReportValue("완주 세션", "$completed")
-                        ReportValue("획득 코인", "+$earned")
-                        ReportValue("사용 코인", "−$spent")
+                        ReportValue("획득 코인", "+${formatCoinCents(earned)}")
+                        ReportValue("사용 코인", "−${formatCoinCents(spent)}")
                     }
+                    if (taxed > 0) Text("미출석 세금 −${formatCoinCents(taxed)}코인", color = MaterialTheme.colorScheme.error)
                 }
             }
         }
@@ -1292,10 +1297,10 @@ private fun ReportScreen(state: MainUiState, permissionRefresh: Int) {
                     val bonusCoins = studyBonusTransactions.values.flatten().sumOf { it.amount }
                     if (bonusCoins > 0) {
                         Divider()
-                        Text("공부 앱 보너스 +${bonusCoins}코인", fontWeight = FontWeight.SemiBold, color = CoinGold)
+                        Text("공부 앱 보너스 +${formatCoinCents(bonusCoins)}코인", fontWeight = FontWeight.SemiBold, color = CoinGold)
                         studyBonusTransactions.forEach { (packageName, entries) ->
                             val appName = packageName?.let { state.installedApps.firstOrNull { app -> app.packageName == it }?.appName } ?: "선택 앱"
-                            Text("$appName · ${entries.sumOf { it.durationMinutes }}분 사용 · +${entries.sumOf { it.amount }}코인", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text("$appName · ${entries.sumOf { it.durationMinutes }}분 사용 · +${formatCoinCents(entries.sumOf { it.amount })}코인", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                     }
                     Divider()
@@ -1369,19 +1374,58 @@ private fun SettingsScreen(state: MainUiState, viewModel: FocusCoinViewModel, pe
     val access = remember(permissionRefresh) { PermissionStatus.accessibilityEnabled(context) }
     var resetConfirm by remember { mutableStateOf(false) }
     var showPrivacy by remember { mutableStateOf(false) }
+    var coinRateText by remember { mutableStateOf(formatCoinValue(state.preferences.coinPerMinute)) }
+    var dailyCapText by remember { mutableStateOf(state.preferences.dailyCoinCap.toString()) }
     LazyColumn(Modifier.fillMaxSize(), contentPadding = androidx.compose.foundation.layout.PaddingValues(20.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
         item { PageHeading("설정", "나에게 맞게 집중 방식을 조정하세요") }
         item {
             SettingsCard("코인 적립") {
-                StepperRow("분당 코인", "${state.preferences.coinPerMinute}코인", { viewModel.setCoinPerMinute(state.preferences.coinPerMinute - 1) }, { viewModel.setCoinPerMinute(state.preferences.coinPerMinute + 1) })
-                StepperRow("완주 보너스", "+${state.preferences.completionBonus}코인", { viewModel.setCompletionBonus(state.preferences.completionBonus - 1) }, { viewModel.setCompletionBonus(state.preferences.completionBonus + 1) })
+                OutlinedTextField(
+                    value = coinRateText,
+                    onValueChange = { value ->
+                        val clean = value.replace(',', '.').filter { it.isDigit() || it == '.' }.let { text ->
+                            val dot = text.indexOf('.')
+                            if (dot < 0) text else text.take(dot + 1) + text.drop(dot + 1).replace(".", "").take(2)
+                        }
+                        coinRateText = clean
+                    },
+                    label = { Text("1분당 지급 코인") },
+                    suffix = { Text("코인") },
+                    supportingText = { Text("소수 둘째 자리까지 · 예: 0.5") },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Button(
+                    onClick = {
+                        coinRateText.toDoubleOrNull()?.takeIf { it >= 0.01 }?.let {
+                            viewModel.setCoinPerMinute(it)
+                            coinRateText = formatCoinValue(it.coerceAtMost(100.0))
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) { Text("분당 코인 저장") }
+                OutlinedTextField(
+                    value = dailyCapText,
+                    onValueChange = { dailyCapText = it.filter(Char::isDigit).take(6) },
+                    label = { Text("하루 최대 적립 코인") },
+                    suffix = { Text("코인") },
+                    supportingText = { Text("공부 세션과 공부 앱 보너스를 합친 하루 적립 한도예요.") },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Button(
+                    onClick = { dailyCapText.toIntOrNull()?.let { viewModel.setDailyCoinCap(it); dailyCapText = it.coerceIn(0, 100_000).toString() } },
+                    modifier = Modifier.fillMaxWidth()
+                ) { Text("하루 적립 한도 저장") }
                 StepperRow(
                     "하루 앱 보너스 상한",
                     if (state.preferences.studyAppDailyBonusCapCoins == 0) "끔" else "${state.preferences.studyAppDailyBonusCapCoins}코인",
                     { viewModel.setStudyAppDailyBonusCap(state.preferences.studyAppDailyBonusCapCoins - 10) },
                     { viewModel.setStudyAppDailyBonusCap(state.preferences.studyAppDailyBonusCapCoins + 10) }
                 )
-                Text("선택한 공부 앱 전체의 보너스를 합산해 적용합니다. 0으로 설정하면 앱 보너스 적립이 꺼집니다.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text("1분 미만의 남은 시간은 다음 분까지 누적하고, 하루 한도에 도달하면 그날의 추가 코인 적립을 멈춰요. 0으로 설정하면 코인이 적립되지 않습니다. 앱 보너스에는 별도의 상한도 함께 적용됩니다.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
         item {
@@ -1459,7 +1503,6 @@ private fun TimerScreen(state: MainUiState, viewModel: FocusCoinViewModel, onBac
     val timer = state.preferences.timer
     var selectedSubjectId by remember(timer.sessionId, initialSubjectId) { mutableStateOf(initialSubjectId ?: timer.subjectPlanId ?: state.subjectPlans.firstOrNull()?.id) }
     val selectedSubject = state.subjectPlans.firstOrNull { it.id == selectedSubjectId }
-    var customMinutes by remember { mutableStateOf("") }
     var showFinishConfirm by remember { mutableStateOf(false) }
     var clock by remember { mutableStateOf(System.currentTimeMillis()) }
     LaunchedEffect(timer.sessionId, timer.status) {
@@ -1472,9 +1515,13 @@ private fun TimerScreen(state: MainUiState, viewModel: FocusCoinViewModel, onBac
     val elapsed = timer.elapsedAt(clock)
     val planMillis = timer.plannedMinutes * 60_000L
     val remaining = (planMillis - elapsed).coerceAtLeast(0L)
-    val progress = if (planMillis > 0) (elapsed.toFloat() / planMillis).coerceIn(0f, 1f) else 0f
-    val expected = timer.plannedMinutes * state.preferences.coinPerMinute + state.preferences.completionBonus
-    val expectedBreak = (state.preferences.breakStudyRemainderMinutes + timer.plannedMinutes) / 25 * 5
+    val progress = if (planMillis > 0) (elapsed.toFloat() / planMillis).coerceIn(0f, 1f) else (elapsed % 60_000L) / 60_000f
+    val elapsedWholeMinutes = (elapsed / 60_000L).toInt().coerceAtLeast(0)
+    val todayStart = startOfDay(System.currentTimeMillis())
+    val earnedTodayCents = state.transactions.filter { it.createdAt >= todayStart && it.type in setOf("EARN", "BONUS") }.sumOf { it.amount }
+    val remainingDailyCap = (state.preferences.dailyCoinCap * 100L - earnedTodayCents).coerceAtLeast(0L)
+    val expectedCents = (elapsedWholeMinutes.toLong() * state.preferences.coinPerMinuteCents).coerceAtMost(remainingDailyCap).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+    val expectedBreak = (state.preferences.breakStudyRemainderMinutes + elapsedWholeMinutes) / 25 * 5
     val latestSession = state.sessions.firstOrNull()
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1486,7 +1533,7 @@ private fun TimerScreen(state: MainUiState, viewModel: FocusCoinViewModel, onBac
                 Column(Modifier.fillMaxWidth().padding(22.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Icon(Icons.Filled.CheckCircle, null, tint = Mint, modifier = Modifier.size(42.dp))
                     Text("집중 세션 완료!", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
-                    Text("코인을 모았어요. ${latestSession.earnedCoins} 코인", color = CoinGold, fontWeight = FontWeight.Bold)
+                    Text("코인을 모았어요. ${formatCoinCents(latestSession.earnedCoins)} 코인", color = CoinGold, fontWeight = FontWeight.Bold)
                     if (latestSession.breakEarnedMinutes > 0) Text("계획된 휴식 ${latestSession.breakEarnedMinutes}분을 받았어요.", color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.SemiBold)
                     if (latestSession.subjectName.isNotBlank()) Text("${latestSession.subjectName} 공부 기록이 저장됐어요.", style = MaterialTheme.typography.bodySmall)
                     Button(onClick = onBack) { Text("완료") }
@@ -1500,26 +1547,14 @@ private fun TimerScreen(state: MainUiState, viewModel: FocusCoinViewModel, onBac
                     FilterChip(selected = selectedSubject?.id == subject.id, onClick = { selectedSubjectId = subject.id }, label = { Text(subject.subjectName) })
                 }
             }
-            Text("집중 시간을 선택하세요", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-            Row(horizontalArrangement = Arrangement.spacedBy(9.dp)) {
-                listOf(25, 50, 90).forEach { minutes ->
-                    OutlinedButton(onClick = { viewModel.startTimer(minutes, selectedSubject) }, modifier = Modifier.weight(1f), shape = RoundedCornerShape(18.dp)) {
-                        Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.padding(vertical = 6.dp)) {
-                            Text("${minutes}분", fontWeight = FontWeight.Bold)
-                            Text("${minutes * state.preferences.coinPerMinute + state.preferences.completionBonus} 코인", style = MaterialTheme.typography.labelSmall)
-                        }
-                    }
-                }
-            }
             Card(shape = RoundedCornerShape(20.dp)) {
                 Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text("직접 시간 입력", fontWeight = FontWeight.Bold)
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        OutlinedTextField(customMinutes, { customMinutes = it.filter(Char::isDigit).take(3) }, modifier = Modifier.weight(1f), label = { Text("분 (1~180)") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), singleLine = true)
-                        Spacer(Modifier.width(10.dp))
-                        Button(onClick = { viewModel.startTimer(customMinutes.toIntOrNull()?.coerceIn(1, 180) ?: 25, selectedSubject) }) { Text("시작") }
+                    Text("스톱워치 집중", fontWeight = FontWeight.Bold)
+                    Text("시간 제한 없이 0초부터 기록해요. 완료한 1분마다 ${formatCoinValue(state.preferences.coinPerMinute)}코인을 받고, 하루 최대 ${state.preferences.dailyCoinCap}코인까지 적립됩니다.", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text("완료한 공부 25분마다 휴식 5분을 받아요.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Button(onClick = { viewModel.startTimer(selectedSubject) }, modifier = Modifier.fillMaxWidth().height(56.dp), shape = RoundedCornerShape(18.dp)) {
+                        Icon(Icons.Filled.PlayArrow, null); Spacer(Modifier.width(8.dp)); Text("공부 시작", fontSize = 17.sp, fontWeight = FontWeight.Bold)
                     }
-                    Text("완료한 공부 25분마다 휴식 5분을 받아요. 현재 누적 ${state.preferences.breakStudyRemainderMinutes}분이라 이번 세션에서 최대 ${expectedBreak}분이 적립될 수 있어요.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }
         } else {
@@ -1528,11 +1563,13 @@ private fun TimerScreen(state: MainUiState, viewModel: FocusCoinViewModel, onBac
                     Box(contentAlignment = Alignment.Center) {
                         CircularProgressIndicator(progress = { progress }, modifier = Modifier.size(228.dp), strokeWidth = 12.dp, trackColor = MaterialTheme.colorScheme.surfaceVariant)
                         Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            Text(formatTime(remaining), fontSize = 40.sp, fontWeight = FontWeight.Bold)
+                            Text(formatTime(if (timer.plannedMinutes > 0) remaining else elapsed), fontSize = 40.sp, fontWeight = FontWeight.Bold)
                             Text(if (timer.status == "PAUSED") "일시정지" else "집중 중", color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                     }
-                    Text("예상 획득 ${expected} 코인", color = CoinGold, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                    Text("예상 타이머 코인 ${formatCoinCents(expectedCents)}개", color = CoinGold, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                    val untilNextCoin = if (elapsed % 60_000L == 0L) 60_000L else ((60_000L - elapsed % 60_000L + 999L) / 1_000L) * 1_000L
+                    Text("완료한 분 ${elapsedWholeMinutes}분 · 다음 코인까지 ${formatTime(untilNextCoin)}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     if (timer.subjectName.isNotBlank()) Text("과목 · ${timer.subjectName}", color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.SemiBold)
                     Text("예상 휴식 적립 ${expectedBreak}분 · 지갑 ${state.preferences.breakBalanceMinutes}분", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     Text("잠긴 앱 ${state.appLocks.count { it.isLocked }}개", color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -1549,7 +1586,7 @@ private fun TimerScreen(state: MainUiState, viewModel: FocusCoinViewModel, onBac
     if (showFinishConfirm) AlertDialog(
         onDismissRequest = { showFinishConfirm = false },
         title = { Text("공부를 종료할까요?") },
-        text = { Text("완주 전 종료하면 실제로 집중한 온전한 분만 적립되고 완주 보너스는 지급되지 않습니다.") },
+        text = { Text("실제로 집중한 온전한 분만 코인으로 정산합니다. 1분 미만의 남은 시간은 코인으로 환산되지 않으며, 하루 적립 한도가 적용됩니다.") },
         confirmButton = { TextButton(onClick = { viewModel.finishTimer(); showFinishConfirm = false }) { Text("종료하고 정산") } },
         dismissButton = { TextButton(onClick = { showFinishConfirm = false }) { Text("계속 공부") } }
     )
@@ -1577,7 +1614,10 @@ private fun startOfWeek(time: Long): Long = Calendar.getInstance().apply {
 private fun dayLabel(time: Long): String = SimpleDateFormat("E", Locale.KOREAN).format(Date(time))
 private fun formatTime(millis: Long): String {
     val totalSeconds = (millis / 1_000L).coerceAtLeast(0L)
-    return "%02d:%02d".format(totalSeconds / 60L, totalSeconds % 60L)
+    val hours = totalSeconds / 3600L
+    val minutes = (totalSeconds % 3600L) / 60L
+    val seconds = totalSeconds % 60L
+    return if (hours > 0) "%02d:%02d:%02d".format(hours, minutes, seconds) else "%02d:%02d".format(totalSeconds / 60L, seconds)
 }
 
 private fun appVersion(context: Context): String = runCatching {

@@ -253,12 +253,12 @@ class AppLockAccessibilityService : AccessibilityService() {
 
         if (!focusMode && !confirming) {
             card.addView(label("필요 ${config.unlockCostCoins} 코인 · ${config.unlockDurationMinutes}분 이용", 16, 0xFFBDB5FF.toInt(), true, Gravity.CENTER), matchWidth())
-            card.addView(label("보유 ${preferences.balance} 코인", 14, 0xFFC7C5D2.toInt(), false, Gravity.CENTER), matchWidth())
+            card.addView(label("보유 ${formatCoinValue(preferences.balance)} 코인", 14, 0xFFC7C5D2.toInt(), false, Gravity.CENTER), matchWidth())
             addSpace(card, px(12))
             if (preferences.balance >= config.unlockCostCoins) {
                 card.addView(actionButton("코인으로 해제하기", 0xFF7163D8.toInt()) { showOverlay(config, preferences, confirming = true) }, matchWidth())
             } else {
-                card.addView(label("코인이 ${config.unlockCostCoins - preferences.balance}개 부족해요.", 14, 0xFFFFB5B5.toInt(), true, Gravity.CENTER), matchWidth())
+                card.addView(label("코인이 ${formatCoinValue(config.unlockCostCoins - preferences.balance)}개 부족해요.", 14, 0xFFFFB5B5.toInt(), true, Gravity.CENTER), matchWidth())
                 addSpace(card, px(6))
                 card.addView(actionButton("공부 시작하기", 0xFF168C83.toInt()) { openMainActivity() }, matchWidth())
             }

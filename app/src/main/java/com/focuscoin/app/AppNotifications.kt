@@ -29,7 +29,7 @@ object AppNotifications {
             Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
-        val message = if (earnedCoins > 0) "공부 세션을 정산했어요. 코인 ${earnedCoins}개를 적립했습니다." else "공부 세션을 정산했어요. 1분 미만은 코인으로 적립되지 않습니다."
+        val message = if (earnedCoins > 0) "공부 세션을 정산했어요. 코인 ${formatCoinCents(earnedCoins)}개를 적립했습니다." else "공부 세션을 정산했어요. 1분 미만은 코인으로 적립되지 않습니다."
         val notification = NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_focuscoin)
             .setContentTitle("FocusCoin 집중 세션 정산")
