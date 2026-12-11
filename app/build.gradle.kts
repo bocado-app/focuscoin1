@@ -20,8 +20,8 @@ android {
         applicationId = "com.focuscoin.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = providers.gradleProperty("FOCUSCOIN_VERSION_CODE").orNull?.toIntOrNull() ?: 1
-        versionName = providers.gradleProperty("FOCUSCOIN_VERSION_NAME").orNull ?: "1.0.0"
+        versionCode = providers.gradleProperty("FOCUSCOIN_VERSION_CODE").orNull?.toIntOrNull() ?: 1_004_000
+        versionName = providers.gradleProperty("FOCUSCOIN_VERSION_NAME").orNull ?: "1.4.0"
     }
 
     signingConfigs {
